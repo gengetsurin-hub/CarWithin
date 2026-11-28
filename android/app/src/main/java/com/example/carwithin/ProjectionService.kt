@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.net.wifi.p2p.WifiP2pDevice
 import android.os.Binder
 import android.os.Handler
@@ -35,6 +37,14 @@ internal data class ProjectionState(
     val testPattern: Boolean = false,
     val fps: Int = 20,
     val model: InstrumentModel = InstrumentModel.NINEBOT_FIVE,
+    val sourceApp: SourceApp = SourceApp.OPPO_CARPLUS,
+    val koveHost: String = EylinkProtocol.DEFAULT_HOST,
+    val koveSsid: String = EylinkProtocol.DEFAULT_SSID,
+    val sharpen: Float = 0.55f,
+    val kove43: Boolean = false,
+    val requestSize: String = "848x480",
+    val jpegQuality: Int = 70,
+    val fill: FillMode = FillMode.FIT,
     val logs: List<String> = emptyList(),
 )
 
@@ -54,8 +64,15 @@ class ProjectionService : Service() {
     private var route: P2pController.Route? = null
     private var source: CarLifeSession? = null
     private var output: InstrumentOutput? = null
+    private var eylinkOutput: EylinkOutput? = null
+    private var eylinkNetwork: android.net.Network? = null
+    private var hotspot: HotspotJoiner? = null
     private var foreground = false
     private var autoOutput = false
+    private var joiningKove = false
+    /** 向 CarLife 请求的画布尺寸；625X 开「4:3 渲染」时用 640×480，省掉一次缩放和黑边。 */
+    private var requestWidth = InstrumentOutput.WIDTH
+    private var requestHeight = InstrumentOutput.HEIGHT
     private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
 
     override fun onCreate() {
@@ -64,7 +81,15 @@ class ProjectionService : Service() {
         val savedModel = InstrumentModel.entries.find { it.name == settings.getString("model", null) }
         mutableState.update {
             it.copy(fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
-                model = savedModel ?: it.model)
+                model = savedModel ?: it.model,
+                sourceApp = SourceApp.fromId(settings.getString("source_app", null)),
+                koveHost = settings.getString("kove_host", EylinkProtocol.DEFAULT_HOST) ?: EylinkProtocol.DEFAULT_HOST,
+                koveSsid = settings.getString("kove_ssid", EylinkProtocol.DEFAULT_SSID) ?: EylinkProtocol.DEFAULT_SSID,
+                sharpen = settings.getFloat("kove_sharpen", 0.55f),
+                kove43 = settings.getBoolean("kove_43", false),
+                requestSize = settings.getString("request_size", "848x480") ?: "848x480",
+                jpegQuality = settings.getInt("jpeg_quality", 70).coerceIn(50, 95),
+                fill = FillMode.entries.find { it.name == settings.getString("kove_fill", null) } ?: FillMode.FIT)
         }
         p2p = P2pController(this, object : P2pController.Listener {
             override fun log(message: String) = record(message)
@@ -107,6 +132,11 @@ class ProjectionService : Service() {
 
     internal fun selectModel(model: InstrumentModel) {
         if (state.value.connecting || route != null) return
+        if (state.value.model != model) stopOutput()
+        if (model != InstrumentModel.KOVE_625X) {
+            hotspot?.release()
+            eylinkNetwork = null
+        }
         mutableState.update { it.copy(model = model) }
         settings.edit().putString("model", model.name).apply()
     }
@@ -126,16 +156,108 @@ class ProjectionService : Service() {
         settings.edit().putInt("fps", fps).apply()
     }
 
+    internal fun selectSource(app: SourceApp) {
+        if (source != null || output != null) return
+        mutableState.update { it.copy(sourceApp = app) }
+        settings.edit().putString("source_app", app.id).apply()
+        record("车机来源切换为 " + app.title)
+    }
+
+    internal fun updateKoveSettings(host: String, ssid: String, password: String, key: String = "", mac: String = "") {
+        if (source != null || output != null) return
+        val cleanHost = host.trim().ifBlank { EylinkProtocol.DEFAULT_HOST }
+        val cleanSsid = ssid.trim()
+        val oldPassword = settings.getString("kove_pwd", EylinkProtocol.DEFAULT_PASSWORD)
+        val cleanPassword = password.ifBlank { oldPassword ?: EylinkProtocol.DEFAULT_PASSWORD }
+        val oldKey = settings.getString("kove_key", EylinkProtocol.DEFAULT_KEY) ?: ""
+        val oldMac = settings.getString("kove_mac", EylinkProtocol.DEFAULT_MAC) ?: ""
+        settings.edit().putString("kove_host", cleanHost)
+            .putString("kove_ssid", cleanSsid)
+            .putString("kove_pwd", cleanPassword)
+            .putString("kove_key", key.ifBlank { oldKey })
+            .putString("kove_mac", mac.ifBlank { oldMac }).apply()
+        mutableState.update { it.copy(koveHost = cleanHost, koveSsid = cleanSsid) }
+        record("凯越设置已保存：$cleanSsid · $cleanHost")
+    }
+
+    /** 文字锐化强度：0=关，0.35 弱，0.55 中，0.8 强。投屏中不允许改。 */
+    internal fun setSharpen(value: Float) {
+        if (state.value.outputRunning) return
+        val clamped = value.coerceIn(0f, 1f)
+        settings.edit().putFloat("kove_sharpen", clamped).apply()
+        mutableState.update { it.copy(sharpen = clamped) }
+        record("文字锐化改为 $clamped")
+    }
+
+    /** 625X 专用：向 CarLife 请求 4:3 画布（640×480），省掉 16:9 → 4:3 的黑边与一次缩放。 */
+    internal fun setKove43(enabled: Boolean) {
+        if (state.value.carLifeRunning || state.value.outputRunning) return
+        settings.edit().putBoolean("kove_43", enabled).apply()
+        mutableState.update { it.copy(kove43 = enabled) }
+        record(if (enabled) "4:3 渲染已开启：CarLife 将按 640×480 协商" else "4:3 渲染已关闭")
+    }
+
+    /** 625X 向 CarLife 请求的源分辨率（CarWith 会就近改写成它支持的尺寸）。 */
+    internal fun setRequestSize(size: String) {
+        if (state.value.carLifeRunning) return
+        val parts = size.lowercase().split("x")
+        val w = parts.getOrNull(0)?.toIntOrNull() ?: return
+        val h = parts.getOrNull(1)?.toIntOrNull() ?: return
+        if (w !in 320..1920 || h !in 200..1080 || w % 2 != 0 || h % 2 != 0) return
+        val text = "${w}x$h"
+        settings.edit().putString("request_size", text).apply()
+        mutableState.update { it.copy(requestSize = text) }
+        record("源分辨率请求改为 $text")
+    }
+
+    /** 625X JPEG 画质：50–95；帧体积越小，仪表 ACK 越快、延迟越低。 */
+    internal fun setJpegQuality(value: Int) {
+        if (state.value.outputRunning) return
+        val q = value.coerceIn(50, 95)
+        settings.edit().putInt("jpeg_quality", q).apply()
+        mutableState.update { it.copy(jpegQuality = q) }
+        record("JPEG 画质改为 q$q")
+    }
+
+    /** 625X 画面填充方式：等比黑边 / 裁切填满 / 拉伸填满。 */
+    internal fun setFill(mode: FillMode) {
+        if (state.value.outputRunning) return
+        settings.edit().putString("kove_fill", mode.name).apply()
+        mutableState.update { it.copy(fill = mode) }
+        record("画面填充改为 " + mode.label)
+    }
+
+    /** 手动加入仪表热点（625X 是 KY_ADV_* 普通 AP）。 */
+    internal fun connectKove(onJoined: (Boolean) -> Unit = {}) {
+        if (mutableState.value.model != InstrumentModel.KOVE_625X) return
+        joinKoveHotspot { ok ->
+            if (ok && source != null) startEylinkOutput(false)
+            onJoined(ok)
+        }
+    }
+
+    internal fun disconnectKove() {
+        hotspot?.release()
+        eylinkNetwork = null
+        stopOutput("已断开仪表")
+        mutableState.update { it.copy(connected = false, connection = "仪表未连接") }
+    }
+
     internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false) {
         if (source != null) return
         if (state.value.testPattern) stopOutput()
         keepRunning()
+        // 固定请求 848×480；4:3 请在 CarWith「显示设置 → 分辨率 → 自定义」里设 640×480，
+        // CarWith 会以用户设置为准（实测最佳）。
+        requestWidth = InstrumentOutput.WIDTH
+        requestHeight = InstrumentOutput.HEIGHT
+        record("CarLife 请求画布 ${requestWidth}×${requestHeight}")
         val session = CarLifeSession(state.value.fps)
         source = session
         autoOutput = withInstrument
         session.attach(previewSurface)
-        mutableState.update { it.copy(carLifeRunning = true, source = "等待 Car+ 的本机 CarLife 连接") }
-        receiver.execute { session.link.connect(45_000) }
+        mutableState.update { it.copy(carLifeRunning = true, source = "等待 " + state.value.sourceApp.title + " 的本机 CarLife 连接") }
+        receiver.execute { session.link.connect(90_000) }
         if (autoOutput) prepareInstrument(canReconnect)
         main.postDelayed({
             if (source === session && !session.hasPicture) {
@@ -149,12 +271,53 @@ class ProjectionService : Service() {
         }, 75_000)
     }
 
+    private fun joinKoveHotspot(onDone: (Boolean) -> Unit) {
+        if (joiningKove) {
+            record("正在加入仪表 Wi-Fi，忽略重复请求")
+            return
+        }
+        joiningKove = true
+        fun finish(ok: Boolean) {
+            joiningKove = false
+            onDone(ok)
+        }
+        val joiner = hotspot ?: HotspotJoiner(this) { record(it) }.also { hotspot = it }
+        val ssid = settings.getString("kove_ssid", EylinkProtocol.DEFAULT_SSID) ?: EylinkProtocol.DEFAULT_SSID
+        val password = settings.getString("kove_pwd", EylinkProtocol.DEFAULT_PASSWORD) ?: EylinkProtocol.DEFAULT_PASSWORD
+        hotspot?.current()?.let { existing ->
+            eylinkNetwork = existing
+            mutableState.update { it.copy(connected = true, connecting = false, connection = "已加入 $ssid") }
+            finish(true)
+            return
+        }
+        mutableState.update { it.copy(connecting = true, connection = "正在加入仪表 Wi-Fi") }
+        joiner.join(
+            ssid, password,
+            onReady = { network ->
+                eylinkNetwork = network
+                mutableState.update { it.copy(connected = true, connecting = false, connection = "已加入 $ssid") }
+                record("已加入仪表 Wi-Fi：$ssid")
+                finish(true)
+            },
+            onFailed = { message ->
+                mutableState.update { it.copy(connected = false, connecting = false, connection = message) }
+                record(message)
+                finish(false)
+            },
+        )
+    }
+
     private fun prepareInstrument(canReconnect: Boolean) {
+        val model = state.value.model
+        if (model == InstrumentModel.KOVE_625X) {
+            mutableState.update { it.copy(output = "正在加入仪表 Wi-Fi") }
+            joinKoveHotspot { ok -> if (ok && autoOutput) startEylinkOutput(false) }
+            return
+        }
         if (route != null) {
             startOutput(false)
             return
         }
-        val model = state.value.model
         val key = model.name
         val name = settings.getString("target_name_" + key, null)
         val mac = settings.getString("target_mac_" + key, null)
@@ -191,6 +354,10 @@ class ProjectionService : Service() {
     }
 
     internal fun startOutput(testPattern: Boolean) {
+        if (state.value.model == InstrumentModel.KOVE_625X) {
+            startEylinkOutput(testPattern)
+            return
+        }
         val target = route ?: return
         if ((!testPattern && source == null) || output != null) return
         keepRunning()
@@ -233,12 +400,111 @@ class ProjectionService : Service() {
         sender.execute { session.run() }
     }
 
+    /** 仅调试：在本机跑 100 帧「缩放 + 锐化 + JPEG」，给出手机端每帧耗时。 */
+    internal fun runBenchmark() {
+        sender.execute {
+            try {
+                val src = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+                val srcCanvas = Canvas(src)
+                srcCanvas.drawColor(0xFF102030.toInt())
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                val out = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+                val outCanvas = Canvas(out)
+                val s1 = IntArray(640 * 480)
+                val s2 = IntArray(640 * 480)
+                val rect = android.graphics.RectF(0f, 0f, 640f, 480f)
+                fun oneFrame(sharpen: Float) {
+                    outCanvas.drawColor(android.graphics.Color.BLACK)
+                    outCanvas.drawBitmap(src, null, rect, paint)
+                    if (sharpen > 0f) TextSharpener.sharpen(out, sharpen, s1, s2)
+                    out.compress(Bitmap.CompressFormat.JPEG, 85, java.io.ByteArrayOutputStream(64 * 1024))
+                }
+                repeat(10) { oneFrame(0f) }
+                repeat(10) { oneFrame(0.55f) }
+                val n = 100
+                var t = SystemClock.elapsedRealtimeNanos()
+                repeat(n) { oneFrame(0f) }
+                val plain = (SystemClock.elapsedRealtimeNanos() - t) / 1_000_000.0 / n
+                t = SystemClock.elapsedRealtimeNanos()
+                repeat(n) { oneFrame(0.55f) }
+                val sharp = (SystemClock.elapsedRealtimeNanos() - t) / 1_000_000.0 / n
+                record(String.format(java.util.Locale.ROOT, "BENCH: 1280→640 + JPEG85 无锐化 %.1fms/帧，锐化0.55 %.1fms/帧", plain, sharp))
+                src.recycle(); out.recycle()
+            } catch (error: Exception) {
+                record("BENCH 失败：" + error.message)
+            }
+        }
+    }
+
     internal fun pauseOutput() {
         autoOutput = false
         stopOutput()
     }
 
+    /** 凯越 625X：JPEG 640×480 走 8200，控制走 11113。 */
+    private fun startEylinkOutput(testPattern: Boolean) {
+        if ((!testPattern && source == null) || eylinkOutput != null) return
+        val network = eylinkNetwork ?: hotspot?.current()
+        if (network == null) {
+            mutableState.update { it.copy(output = "请先加入仪表 Wi-Fi") }
+            record("尚未加入仪表 Wi-Fi，无法连接 625X")
+            return
+        }
+        keepRunning()
+        val host = settings.getString("kove_host", EylinkProtocol.DEFAULT_HOST) ?: EylinkProtocol.DEFAULT_HOST
+        lateinit var session: EylinkOutput
+        session = EylinkOutput(
+            host = host,
+            network = network,
+            ssid = settings.getString("kove_ssid", EylinkProtocol.DEFAULT_SSID)
+                ?.ifBlank { EylinkProtocol.DEFAULT_SSID } ?: EylinkProtocol.DEFAULT_SSID,
+            password = settings.getString("kove_pwd", EylinkProtocol.DEFAULT_PASSWORD)
+                ?.ifBlank { EylinkProtocol.DEFAULT_PASSWORD } ?: EylinkProtocol.DEFAULT_PASSWORD,
+            key = settings.getString("kove_key", EylinkProtocol.DEFAULT_KEY)
+                ?.ifBlank { EylinkProtocol.DEFAULT_KEY } ?: EylinkProtocol.DEFAULT_KEY,
+            mac = settings.getString("kove_mac", EylinkProtocol.DEFAULT_MAC)
+                ?.ifBlank { EylinkProtocol.DEFAULT_MAC } ?: EylinkProtocol.DEFAULT_MAC,
+            preview = if (testPattern) null else preview,
+            quality = 80,
+            sharpen = 0.175f,
+            fillScale = StreamProfile.Scale.FIT,
+            targetFps = state.value.fps,
+            onStatus = { status ->
+                main.post {
+                    if (eylinkOutput === session) mutableState.update { it.copy(output = status) }
+                }
+            },
+            onLog = { message ->
+                main.post { if (eylinkOutput === session) record(message) }
+            },
+            onFinished = {
+                main.post {
+                    if (eylinkOutput === session) stopOutput("EYLink 投屏已结束")
+                }
+            },
+        )
+        eylinkOutput = session
+        if (!testPattern) source?.enableInstrument(true)
+        mutableState.update {
+            it.copy(
+                outputRunning = true,
+                testPattern = testPattern,
+                output = if (testPattern) "正在发送动态测试图" else "等待 CarLife 画面",
+            )
+        }
+        sender.execute { session.run() }
+    }
+
     private fun stopOutput(message: String = "投屏已停止") {
+        val eylink = eylinkOutput
+        if (eylink != null) {
+            eylinkOutput = null
+            eylink.stop()
+            source?.enableInstrument(false)
+            mutableState.update { it.copy(outputRunning = false, testPattern = false, output = message) }
+            releaseForegroundIfIdle()
+            return
+        }
         val session = output ?: return
         output = null
         session.stop()
@@ -303,6 +569,9 @@ class ProjectionService : Service() {
     override fun onDestroy() {
         output?.stop()
         output = null
+        eylinkOutput?.stop()
+        eylinkOutput = null
+        hotspot?.release()
         val session = source
         source = null
         session?.close()
@@ -314,7 +583,7 @@ class ProjectionService : Service() {
     }
 
     private inner class CarLifeSession(fps: Int) : CarLifeLink.Callback, H264Decoder.Listener {
-        val link = CarLifeLink(this, InstrumentOutput.WIDTH, InstrumentOutput.HEIGHT, fps)
+        val link = CarLifeLink(this, requestWidth, requestHeight, fps)
         private val surfaceDecoder = SurfaceAvcDecoder(main)
         private var instrumentDecoder: H264Decoder? = null
         private var instrumentWaitingForKey = false
@@ -347,6 +616,11 @@ class ProjectionService : Service() {
             this.height = height
             dispatch { mutableState.update { it.copy(width = width, height = height) } }
             onState("CarLife 已协商 " + width + "×" + height + " · " + fps + " FPS，等待画面")
+            dispatch {
+                if (state.value.kove43 && width * 3 != height * 4) {
+                    record("CarWith 未按 4:3 协商（${width}×${height}）；可把「画面填充」设为裁切/拉伸，或在 CarWith 设置→分辨率→自定义")
+                }
+            }
         }
 
         @Synchronized

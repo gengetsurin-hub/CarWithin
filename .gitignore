@@ -37,3 +37,5 @@ __pycache__/
 # Local analysis artifacts
 analysis/
 reference/
+secret.properties
+local.properties

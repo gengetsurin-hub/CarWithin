@@ -30,7 +30,10 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.remember
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -102,9 +105,11 @@ class MainActivity : ComponentActivity() {
     private var projection by mutableStateOf<ProjectionService?>(null)
     private var bound = false
     private var resumed by mutableStateOf(false)
+    private var debugStarted = false
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             projection = (binder as ProjectionService.LocalBinder).service
+            applyDebugExtras()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
@@ -126,6 +131,36 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        applyDebugExtras()
+    }
+
+    /**
+     * 仅 debug 包：允许 adb 直接驱动一次完整流程，便于现场抓日志（HyperOS 会拦截
+     * `adb shell input` 的事件注入）。
+     *
+     * adb shell am start -n com.example.carwithin.kove/com.example.carwithin.MainActivity \
+     *   --ez debug_start true --es model KOVE_625X --es source xiaomi
+     */
+    private fun applyDebugExtras() {
+        if (debugStarted || !BuildConfig.DEBUG || !resumed) return
+        if (intent?.getBooleanExtra("debug_start", false) != true) return
+        val service = projection ?: return
+        debugStarted = true
+        val modelName = intent.getStringExtra("model")
+        modelName?.let { name ->
+            InstrumentModel.entries.find { it.name == name }?.let { service.selectModel(it) }
+        }
+        val app = SourceApp.fromId(intent.getStringExtra("source"))
+        service.selectSource(app)
+        if (intent.hasExtra("kove43")) service.setKove43(intent.getBooleanExtra("kove43", false))
+        intent.getStringExtra("req")?.let { service.setRequestSize(it) }
+        if (intent.getBooleanExtra("bench", false)) service.runBenchmark()
+        if (intent.hasExtra("fill")) {
+            FillMode.entries.find { it.name == intent.getStringExtra("fill") }?.let { service.setFill(it) }
+        }
+        service.record("DEBUG: adb 启动 model=${modelName ?: "-"} source=${app.id}")
+        service.startCarLife(withInstrument = true, canReconnect = hasWifiPermission())
+        launchSource(this, service, app)
     }
 
     override fun onPause() {
@@ -451,7 +486,7 @@ class MainActivity : ComponentActivity() {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f)) {
                         Text("本机 CarLife", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                        Text("OPPO Car+", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Text(state.sourceApp.title, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall)
                     }
                     if (state.carLifeRunning) TextButton(onClick = fullScreen) { Text("全屏") }
@@ -473,8 +508,16 @@ class MainActivity : ComponentActivity() {
                     onClick = {
                         if (state.carLifeRunning) service.stopCarLife()
                         else {
+                            if (!hasWifiPermission()) requestWifiPermission()
+                            val joining = state.model == InstrumentModel.KOVE_625X && !state.connected
+                            if (joining) {
+                                service.connectKove { ok ->
+                                    if (ok) launchSource(this@MainActivity, service, state.sourceApp)
+                                    else service.record("加入仪表 Wi-Fi 失败，未拉起 CarWith")
+                                }
+                            }
                             service.startCarLife(withInstrument = true, canReconnect = hasWifiPermission())
-                            openCarPlus(this@MainActivity, service)
+                            if (!joining) launchSource(this@MainActivity, service, state.sourceApp)
                         }
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -499,6 +542,10 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Output(service: ProjectionService, state: ProjectionState) {
         var showModels by remember { mutableStateOf(false) }
+        var showSources by remember { mutableStateOf(false) }
+        var showKove by remember { mutableStateOf(false) }
+        var showScan by remember { mutableStateOf(false) }
+        val kove = state.model == InstrumentModel.KOVE_625X
         Group("输出设置") {
             Box {
                 Setting(Icons.Outlined.Share, Indigo, "当前输出", state.model.title,
@@ -513,21 +560,50 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Rule()
-            Setting(Icons.Outlined.CheckCircle, Blue, state.connection)
-            if (!state.connected && !state.connecting) {
-                Rule()
-                Setting(Icons.Outlined.Search, Blue, "扫描仪表", onClick = ::scan)
-                state.peers.filter { state.model.matches(it.deviceName) }
-                    .sortedBy { it.deviceName.orEmpty() }.forEach { device ->
-                        Rule()
-                        Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo, device.deviceName.orEmpty(), device.deviceAddress.orEmpty()) {
-                            service.connect(device)
-                        }
+            Box {
+                Setting(Icons.Outlined.Settings, Indigo, "车机来源", state.sourceApp.title,
+                    enabled = !state.carLifeRunning) { showSources = true }
+                DropdownMenu(showSources, { showSources = false }) {
+                    SourceApp.entries.forEach { app ->
+                        DropdownMenuItem(text = { Text(app.title) }, onClick = {
+                            service.selectSource(app)
+                            showSources = false
+                        })
                     }
+                }
             }
-            if (state.connected || state.connecting) {
+            Rule()
+            Setting(Icons.Outlined.CheckCircle, Blue, state.connection)
+            if (kove) {
                 Rule()
-                Setting(Icons.Outlined.Close, Red, "断开仪表", onClick = service::disconnect)
+                Setting(ImageVector.vectorResource(R.drawable.ic_qr_scan), Blue, "扫二维码",
+                    enabled = !state.carLifeRunning && !state.outputRunning) { showScan = true }
+                if (!state.connected) {
+                    Rule()
+                    Setting(Icons.Outlined.Search, Blue, "加入仪表 Wi-Fi", onClick = {
+                        if (!hasWifiPermission()) requestWifiPermission()
+                        service.connectKove()
+                    })
+                } else {
+                    Rule()
+                    Setting(Icons.Outlined.Close, Red, "断开仪表", onClick = service::disconnectKove)
+                }
+            } else {
+                if (!state.connected && !state.connecting) {
+                    Rule()
+                    Setting(Icons.Outlined.Search, Blue, "扫描仪表", onClick = ::scan)
+                    state.peers.filter { state.model.matches(it.deviceName) }
+                        .sortedBy { it.deviceName.orEmpty() }.forEach { device ->
+                            Rule()
+                            Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo, device.deviceName.orEmpty(), device.deviceAddress.orEmpty()) {
+                                service.connect(device)
+                            }
+                        }
+                }
+                if (state.connected || state.connecting) {
+                    Rule()
+                    Setting(Icons.Outlined.Close, Red, "断开仪表", onClick = service::disconnect)
+                }
             }
         }
         Group("投屏") {
@@ -543,15 +619,57 @@ class MainActivity : ComponentActivity() {
                 Setting(ImageVector.vectorResource(R.drawable.ic_test_grid), Orange, "动态测试图", enabled = state.connected) { service.startOutput(true) }
             }
         }
-        Text("让仪表进入投屏模式，再扫描并选择对应设备。", Modifier.padding(horizontal = 8.dp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        if (showScan) QrScanDialog(service, onDismiss = { showScan = false }, onManual = {
+            showScan = false
+            showKove = true
+        })
+        if (showKove) KoveSettingsDialog(service, state) { showKove = false }
+        Text(
+            if (kove) "625X：先在仪表上打开投屏，点「加入仪表 Wi-Fi」，再投送 CarLife。"
+            else "让仪表进入投屏模式，再扫描并选择对应设备。",
+            Modifier.padding(horizontal = 8.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+        )
+    }
+
+    @Composable
+    private fun KoveSettingsDialog(service: ProjectionService, state: ProjectionState, onDismiss: () -> Unit) {
+        var host by remember { mutableStateOf(state.koveHost) }
+        var ssid by remember { mutableStateOf(state.koveSsid) }
+        var password by remember { mutableStateOf("") }
+        var key by remember { mutableStateOf("") }
+        var mac by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("仪表参数") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(ssid, { ssid = it }, label = { Text("Wi-Fi 名称（SSID）") }, singleLine = true)
+                    OutlinedTextField(password, { password = it }, label = { Text("Wi-Fi 密码（留空保持）") }, singleLine = true)
+                    OutlinedTextField(host, { host = it }, label = { Text("仪表 IP") }, singleLine = true)
+                    OutlinedTextField(key, { key = it }, label = { Text("二维码 key（留空保持）") }, singleLine = true)
+                    OutlinedTextField(mac, { mac = it }, label = { Text("二维码 mac（留空保持）") }, singleLine = true)
+                    Text("参数来自仪表/车辆二维码；换车时重新填写。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    service.updateKoveSettings(host, ssid, password, key, mac)
+                    onDismiss()
+                }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        )
     }
 
     private fun open(url: String) {
         runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
-            .onFailure { android.widget.Toast.makeText(this, "找不到可打开此链接的应用", android.widget.Toast.LENGTH_SHORT).show() }
+            .onFailure {
+                android.widget.Toast.makeText(this, "找不到可打开此链接的应用", android.widget.Toast.LENGTH_SHORT).show()
+            }
     }
-
 
     private fun hasWifiPermission(): Boolean {
         val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
@@ -561,27 +679,19 @@ class MainActivity : ComponentActivity() {
 
     private fun scan() {
         if (hasWifiPermission()) projection?.scan()
-        else permissions.launch(
+        else requestWifiPermission()
+    }
+
+    private fun requestWifiPermission() {
+        permissions.launch(
             if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
             else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
         )
     }
 
-    override fun onDestroy() {
-        if (bound) unbindService(connection)
-        super.onDestroy()
-    }
-
-    private fun openCarPlus(activity: Activity, service: ProjectionService) {
-        val carPlus = "com.oplus.ocar"
-        val direct = Intent().setComponent(ComponentName(carPlus, "$carPlus.CarlifeActivity"))
-        if (runCatching { activity.startActivity(direct) }.isSuccess) return
-        val menu = packageManager.getLaunchIntentForPackage(carPlus)
-        if (menu != null && runCatching { activity.startActivity(menu) }.isSuccess) {
-            service.record("已打开 Car+，请进入 CarLife 连接界面")
-        } else {
-            service.record("无法直接打开 Car+，请从系统车联界面手动进入 CarLife")
-        }
+    private fun launchSource(activity: Activity, service: ProjectionService, app: SourceApp) {
+        val result = app.launch(activity)
+        service.record(result)
     }
 }
 

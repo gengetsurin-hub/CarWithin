@@ -195,3 +195,10 @@ CarWithin 最初是我出于兴趣做的小工具。感谢大家分享自己的�
 [关注作者（抖音）](https://v.douyin.com/x64M2NbYj0A/)
 
 Copyright © 2026 xmz28
+
+
+## 凯越 625X（Android fork）
+
+本 fork 在 `android/` 中加入小米 CarWith → 凯越 625X（EYLink）投屏：
+扫码填仪表参数、加入仪表 Wi-Fi、640×480 JPEG(q80) 输出。详见 [RELEASE-625X.md](RELEASE-625X.md)，
+安装包见 Releases。
