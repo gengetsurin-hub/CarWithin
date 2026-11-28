@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.carwithin.kove"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "1.4.4-kove.24"
+        versionCode = 27
+        versionName = "1.4.5-kove.25"
 
         buildConfigField("String", "EYLINK_SSID", "\"${secretValue("ssid")}\"")
         buildConfigField("String", "EYLINK_PWD", "\"${secretValue("pwd")}\"")
@@ -36,6 +36,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     signingConfigs {
@@ -69,10 +70,10 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
-    implementation("androidx.camera:camera-core:1.3.4")
-    implementation("androidx.camera:camera-camera2:1.3.4")
-    implementation("androidx.camera:camera-lifecycle:1.3.4")
-    implementation("androidx.camera:camera-view:1.3.4")
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
     implementation("com.google.zxing:core:3.5.3")
     implementation(libs.androidx.lifecycle.runtime.ktx)
     testImplementation(libs.junit)

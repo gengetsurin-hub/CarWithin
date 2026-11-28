@@ -32,7 +32,7 @@ OPPO Car+ 与九号/台铃/极核等仪表，本 fork 增加了 **小米 CarWith
 
 ## 安装
 
-1. 从 Releases 下载 APK（`com.example.carwithin.kove`，可与官方 CarWithin 共存）；
+1. 从 Releases 下载 APK（`com.example.carwithin.kove`，可与官方 CarWithin 共存；release 构建，非 debuggable）；
 2. 首次打开：**输出 → 扫二维码**，用相机对准仪表/车辆上的二维码，
    自动读取 Wi-Fi 名称、密码、仪表 IP、`key`、`mac`（扫不出时可切「手动输入」）。
 3. 「当前输出」选 **凯越 625X（EYLink）**，「车机来源」选 **小米 CarWith**；
@@ -108,7 +108,7 @@ RELEASE-625X.md              本文件
 
 ## 变更记录
 
-当前发布版本：**1.4.4**（`versionCode 26`）。
+当前发布版本：**1.4.5**（`versionCode 27`）。
 
 > 只列新增与修复；调整、移除、撤回的版本不在此记录。
 
@@ -126,6 +126,7 @@ RELEASE-625X.md              本文件
 | 1.4.2 | 「仪表参数」升级为**扫二维码**：相机扫码自动填 Wi-Fi/key/mac，保留手动输入 |
 | 1.4.3 | 修复扫码预览不显示/无响应；JPEG 固定 q80；输出名称简化为「凯越 625X」 |
 | 1.4.4 | 修复二维码识别：改用 `ImageProxy.toBitmap()` 解码（旋转+反色回退），扫码可用 |
+| 1.4.5 | CameraX 升到 1.4.2（native 库 16KB 对齐）；改为 release 签名构建，消除启动时的“16 KB 对齐”兼容性弹窗 |
 
 ## 许可与致谢
 
