@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -148,7 +149,7 @@ internal fun QrScanDialog(
                 if (granted) {
                     Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
                         AndroidView(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
                                 val view = PreviewView(ctx)
                                 val future = ProcessCameraProvider.getInstance(ctx)
@@ -165,7 +166,13 @@ internal fun QrScanDialog(
                                         analysis.setAnalyzer(executor) { imageProxy ->
                                             try {
                                                 if (!handled) {
-                                                    val text = decodeQr(imageProxy)
+                                                    val text = runCatching { decodeQr(imageProxy) }
+                                                        .onFailure { failure ->
+                                                            ContextCompat.getMainExecutor(ctx).execute {
+                                                                service.record("扫码分析异常：" + failure.message)
+                                                            }
+                                                        }
+                                                        .getOrNull()
                                                     if (text != null) {
                                                         val qr = parseInstrumentQr(text)
                                                         if (qr != null) {

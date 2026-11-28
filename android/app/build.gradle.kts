@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.carwithin.kove"
         minSdk = 26
         targetSdk = 35
-        versionCode = 24
-        versionName = "1.4.2-kove.22"
+        versionCode = 25
+        versionName = "1.4.3-kove.23"
 
         buildConfigField("String", "EYLINK_SSID", "\"${secretValue("ssid")}\"")
         buildConfigField("String", "EYLINK_PWD", "\"${secretValue("pwd")}\"")

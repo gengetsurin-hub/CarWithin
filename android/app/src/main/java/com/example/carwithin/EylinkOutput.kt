@@ -86,9 +86,6 @@ internal class EylinkOutput(
         var lastReport = SystemClock.elapsedRealtime()
         var reported = 0L
         var reports = 0
-        var qualityNow = quality
-        var lastAckCount = 0L
-        var lastSentCount = 0L
         val connectedAt = lastReport
         var warnedNoFrame = false
 
@@ -127,7 +124,7 @@ internal class EylinkOutput(
                 }
 
                 val jpeg = ByteArrayOutputStream(64 * 1024)
-                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, qualityNow, jpeg)) {
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, jpeg)) {
                     onLog("JPEG 压缩失败")
                     break
                 }
@@ -143,19 +140,8 @@ internal class EylinkOutput(
                     var status = String.format(
                         Locale.ROOT,
                         "EYLink %d×%d q%d · 发送 %.1f FPS · 累计 %d 帧 · %dKB/帧",
-                        profile.width(), profile.height(), qualityNow, fps, sent, lastJpegSize / 1024,
+                        profile.width(), profile.height(), quality, fps, sent, lastJpegSize / 1024,
                     )
-                    val ackNow = conn.acks()
-                    val ackDelta = ackNow - lastAckCount
-                    val sentDelta = sent - lastSentCount
-                    val behind = sentDelta - ackDelta
-                    if (behind > 0) status += " · 仪表未确认 $behind"
-                    if (behind > 3 && qualityNow > 50) {
-                        qualityNow = (qualityNow - 10).coerceAtLeast(50)
-                        onLog("仪表确认落后 $behind 帧，自动降画质到 q$qualityNow")
-                    }
-                    lastAckCount = ackNow
-                    lastSentCount = sent
                     if (sharpen > 0f && sharpenFrames > 0) {
                         status += String.format(
                             Locale.ROOT, " · 锐化 %.1fms", sharpenMsTotal.toDouble() / sharpenFrames,
