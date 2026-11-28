@@ -2,12 +2,17 @@ package com.example.carwithin
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import android.util.Size
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +44,7 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 
@@ -69,39 +75,27 @@ private fun rotateLuminance(data: ByteArray, width: Int, height: Int, degrees: I
 }
 
 private fun decodeQr(proxy: ImageProxy): String? {
-    val image = proxy.image ?: return null
-    val plane = image.planes[0]
-    val buffer = plane.buffer
-    val width = proxy.width
-    val height = proxy.height
-    val rowStride = plane.rowStride
-    val pixelStride = plane.pixelStride
-    if (width <= 0 || height <= 0 || rowStride <= 0) return null
-    val data = ByteArray(width * height)
-    val row = ByteArray(rowStride)
-    var out = 0
-    for (y in 0 until height) {
-        if (y * rowStride >= buffer.limit()) break
-        buffer.position(y * rowStride)
-        val n = minOf(rowStride, buffer.remaining())
-        buffer.get(row, 0, n)
-        var x = 0
-        while (x < width) {
-            data[out++] = row[x * pixelStride]
-            x++
+    val bitmap = proxy.toBitmap()
+    val matrix = Matrix().apply { postRotate(proxy.imageInfo.rotationDegrees.toFloat()) }
+    val upright = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    if (upright !== bitmap) bitmap.recycle()
+    val width = upright.width
+    val height = upright.height
+    val pixels = IntArray(width * height)
+    upright.getPixels(pixels, 0, width, 0, 0, width, height)
+    upright.recycle()
+    for (invert in booleanArrayOf(false, true)) {
+        val data = if (invert) IntArray(pixels.size) { pixels[it] xor 0x00FFFFFF } else pixels
+        val source = RGBLuminanceSource(width, height, data)
+        try {
+            return qrReader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
+        } catch (notFound: NotFoundException) {
+            // 试反色
+        } finally {
+            qrReader.reset()
         }
     }
-    val rotated = rotateLuminance(data, width, height, proxy.imageInfo.rotationDegrees)
-    return try {
-        val source = PlanarYUVLuminanceSource(
-            rotated.data, rotated.width, rotated.height, 0, 0, rotated.width, rotated.height, false,
-        )
-        qrReader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
-    } catch (notFound: NotFoundException) {
-        null
-    } finally {
-        qrReader.reset()
-    }
+    return null
 }
 
 /**
@@ -130,6 +124,7 @@ internal fun QrScanDialog(
     }
 
     var error by remember { mutableStateOf<String?>(null) }
+    var frames = 0
     var handled by remember { mutableStateOf(false) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val provider = remember { arrayOfNulls<ProcessCameraProvider>(1) }
@@ -161,10 +156,27 @@ internal fun QrScanDialog(
                                             it.setSurfaceProvider(view.surfaceProvider)
                                         }
                                         val analysis = ImageAnalysis.Builder()
+                                            .setResolutionSelector(
+                                                ResolutionSelector.Builder()
+                                                    .setResolutionStrategy(
+                                                        ResolutionStrategy(
+                                                            Size(1280, 720),
+                                                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                                        ),
+                                                    )
+                                                    .build(),
+                                            )
                                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                             .build()
                                         analysis.setAnalyzer(executor) { imageProxy ->
                                             try {
+                                                frames++
+                                                if (frames == 1 || frames % 40 == 0) {
+                                                    val info = "${imageProxy.width}x${imageProxy.height} rot=${imageProxy.imageInfo.rotationDegrees} 第${frames}帧"
+                                                    ContextCompat.getMainExecutor(ctx).execute {
+                                                        service.record("扫码中 " + info)
+                                                    }
+                                                }
                                                 if (!handled) {
                                                     val text = runCatching { decodeQr(imageProxy) }
                                                         .onFailure { failure ->
