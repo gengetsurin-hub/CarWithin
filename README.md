@@ -199,6 +199,23 @@ Copyright © 2026 xmz28
 
 ## 凯越 625X（Android fork）
 
-本 fork 在 `android/` 中加入小米 CarWith → 凯越 625X（EYLink）投屏：
-扫码填仪表参数、加入仪表 Wi-Fi、640×480 JPEG(q80) 输出。详见 [RELEASE-625X.md](RELEASE-625X.md)，
-安装包见 Releases。
+本 fork 在 `android/` 中加入小米 CarWith → 凯越 625X（EYLink）投屏：扫码填仪表参数、
+加入仪表 Wi-Fi、640×480 JPEG(q80) 输出。详见 [RELEASE-625X.md](RELEASE-625X.md)，安装包见 Releases。
+
+### 版本更新记录
+
+| 版本 | 内容 |
+|---|---|
+| 1.0.0 | 首个可运行版本：CarWith 源 + EYLink 输出 + 加入仪表 Wi-Fi |
+| 1.0.1 | 修复握手成功后 JPEG 未发送、仪表停在“加载中” |
+| 1.0.2 | JPEG 画质提升到 q85 |
+| 1.0.3 | 增加文字锐化预处理 |
+| 1.0.9 | 锐化改为亮度增量近似，CPU 约减半 |
+| 1.2.0 | 对齐旧版握手（视频心跳、HU 统计与身份），降低投屏延迟 |
+| 1.3.0 | 设置收敛：固定 q80、锐化 0.175、848×480 源、等比填充 |
+| 1.3.3 | 点「启动本机 CarLife」先加入仪表 Wi-Fi，成功后再拉起 CarWith |
+| 1.3.4 | 参数外置到 `secret.properties` + 「仪表参数」弹窗；发布包不含敏感值 |
+| 1.4.2 | 「仪表参数」升级为**扫二维码**：自动填 Wi-Fi/key/mac，保留手动输入 |
+| 1.4.3 | 修复扫码预览不显示/无响应；JPEG 固定 q80；输出名简化为「凯越 625X」 |
+| 1.4.4 | 修复二维码识别：改用 `ImageProxy.toBitmap()` 解码（旋转+反色回退） |
+| 1.4.5 | CameraX 1.4.2（native 库 16 KB 对齐）+ release 签名，消除启动兼容性弹窗 |
