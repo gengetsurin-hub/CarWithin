@@ -12,12 +12,14 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
     NINEBOT_SEVEN("九号 7 寸（实验）", StreamProfile.sevenInch()),
     TAILING("台铃 4.3 寸", StreamProfile.tailing43()),
     ZEEHO("极核 6.2 寸", StreamProfile.zeeho62()),
-    NINEBOT_JPEG("九号 4.3 寸（实验）", StreamProfile.jpeg43());
+    NINEBOT_JPEG("九号 4.3 寸（实验）", StreamProfile.jpeg43()),
+    KOVE_625X("凯越 625X", StreamProfile.kove625x());
 
     fun matches(name: String?) = when (this) {
         NINEBOT_SEVEN -> name?.matches(Regex("DIRECT-[A-Za-z0-9]{8}")) == true
         TAILING -> DeviceCatalog.tailingCandidate(name)
         ZEEHO -> DeviceCatalog.zeehoCandidate(name)
+        KOVE_625X -> false
         else -> DeviceCatalog.ninebotCandidate(name)
     }
 }
