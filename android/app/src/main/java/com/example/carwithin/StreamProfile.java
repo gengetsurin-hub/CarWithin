@@ -61,7 +61,7 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
         return (transport==Transport.RT150E_TCP || easyConnBle() || zontes150D()) ? "net.easyconn.carman.easyride" :
             hondaWake() || hondaTft() ? "com.sundirohonda.app" : fallback;
     }
-    public static StreamProfile kove625x(){return yunmo(640,480);}
+    public static StreamProfile kove625x(){return new StreamProfile(640,480,20,1500000,0,Scale.FIT,Codec.JPEG,80,Transport.YUNMO_TCP);}
     public static StreamProfile shouqu43(){
         return new StreamProfile(480,208,5,1500000,0,Scale.FIT,Codec.JPEG,65,Transport.SHOUQU_JPEG_TCP);
     }
